@@ -4,6 +4,10 @@ import html
 import io
 import json
 import os
+import gzip
+import lzma
+import bz2
+import zipfile
 import shutil
 import subprocess
 import uuid
@@ -406,8 +410,8 @@ def render_panel_1_upload() -> None:
         left, right = st.columns(2, gap="large")
 
         with left:
-            st.markdown("### Upload file")
-            uploaded = st.file_uploader("", type=None, key="upload_input_file")
+            st.markdown("### Upload")
+            uploaded = st.file_uploader("Upload file", type=None, key="upload_input_file")
             if uploaded is not None:
                 path, data = save_upload(uploaded)
                 st.session_state["input_path"] = path
@@ -442,23 +446,145 @@ def render_panel_1_upload() -> None:
             else:
                 st.info("Upload a file to start.")
 
+
+def _safe_method_name(method: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in str(method or "method"))
+
+
+def _write_selected_candidate_file(cand: CompressionCandidate, folder_name: str = "compression_selected") -> str:
+    run_dir = WORK_ROOT / folder_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    out_path = run_dir / f"selected_{_safe_method_name(cand.method)}{cand.ext or '.bin'}"
+    out_path.write_bytes(cand.data)
+    return str(out_path)
+
+
+def _select_compression_candidate(cand: CompressionCandidate, candidates: list[CompressionCandidate]) -> CompressionCandidate:
+    """Render compressor selector and update session state if user selects another candidate."""
+    if not candidates:
+        return cand
+
+    labels = [
+        f"{c.method} — {c.kind} — {fmt_bytes(c.size_bytes)} — {c.estimated_dna_nt:,} nt"
+        for c in candidates
+    ]
+    current_idx = 0
+    for i, c in enumerate(candidates):
+        if c.method == cand.method and c.size_bytes == cand.size_bytes:
+            current_idx = i
+            break
+
+    selected_idx = st.selectbox(
+        "Select compressor",
+        list(range(len(candidates))),
+        index=current_idx,
+        format_func=lambda i: labels[i],
+        key="selected_compressor_idx",
+    )
+    selected_candidate = candidates[int(selected_idx)]
+    if selected_candidate.method != cand.method or selected_candidate.size_bytes != cand.size_bytes:
+        out_path = _write_selected_candidate_file(selected_candidate)
+        st.session_state["selected_candidate"] = selected_candidate
+        st.session_state["stored_bytes"] = selected_candidate.data
+        st.session_state["stored_file_path"] = out_path
+        return selected_candidate
+    return cand
+
+
+def _extract_inner_bytes_for_preview(data: bytes, kind: str) -> tuple[bytes | None, str]:
+    """Return inner/original-like bytes when a compression candidate is a wrapper container."""
+    try:
+        if kind == "gzip":
+            return gzip.decompress(data), "gunzip"
+        if kind == "xz":
+            return lzma.decompress(data, format=lzma.FORMAT_XZ), "unxz"
+        if kind == "bz2":
+            return bz2.decompress(data), "bunzip2"
+        if kind == "zip" or kind in {"docx", "pptx", "xlsx", "epub"}:
+            with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+                members = [m for m in zf.namelist() if not m.endswith("/")]
+                if not members:
+                    return None, "zip-empty"
+                return zf.read(members[0]), f"zip:{members[0]}"
+    except Exception:
+        return None, "not-extracted"
+    return None, "direct"
+
+
+def _write_preview_candidate_file(cand: CompressionCandidate, original_name: str = "preview") -> str:
+    """Write direct compressed bytes or extracted wrapper contents for before/after preview and quality checks."""
+    data = cand.data
+    kind = cand.kind
+    extracted, source = _extract_inner_bytes_for_preview(data, kind)
+    preview_data = extracted if extracted is not None else data
+    m = detect_magic(preview_data)
+    ext = m.ext if m else (cand.ext or Path(original_name).suffix or ".bin")
+    run_dir = WORK_ROOT / "compression_preview"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    token = sha256_bytes(preview_data)[:12]
+    path = run_dir / f"after_{_safe_method_name(cand.method)}_{token}{ext}"
+    path.write_bytes(preview_data)
+    return str(path)
+
+
+def _render_compression_quality_metrics(input_path: str, after_path: str, cand: CompressionCandidate) -> None:
+    """Show quality/check metrics for the selected compressed representation."""
+    if not input_path or not os.path.exists(input_path) or not after_path or not os.path.exists(after_path):
+        return
+
+    input_bytes = Path(input_path).read_bytes()
+    domain = get_domain(input_path, input_bytes)
+    st.markdown("#### Quality check")
+
+    if domain == "image" and Image is not None:
+        metrics = image_metrics(input_path, after_path)
+        if metrics.get("ok"):
+            c1, c2 = st.columns(2)
+            c1.metric("PSNR", f"{metrics['psnr']:.2f} dB")
+            c2.metric("SSIM", f"{metrics['ssim']:.4f}")
+        else:
+            st.info(f"Image check unavailable: {metrics.get('reason', 'not supported')}")
+        return
+
+    if domain == "text":
+        metrics = text_similarity(input_path, after_path)
+        if metrics.get("ok"):
+            c1, c2 = st.columns(2)
+            c1.metric("Exact text", "Passed" if metrics.get("exact") else "Failed")
+            c2.metric("Similarity", f"{metrics.get('char_position_accuracy', 0):.4f}")
+        else:
+            # Fall back to byte check if the compressed form is not directly text-previewable.
+            same = sha256_bytes(input_bytes) == sha256_bytes(Path(after_path).read_bytes())
+            st.metric("Bit-to-bit", "Same" if same else "Different")
+        return
+
+    if domain == "audio":
+        _render_audio_validation(input_path, after_path)
+        return
+
+    if domain == "video":
+        _render_video_validation(input_path, after_path)
+        return
+
+    after_bytes = Path(after_path).read_bytes()
+    same = sha256_bytes(input_bytes) == sha256_bytes(after_bytes)
+    c1, c2 = st.columns(2)
+    c1.metric("Bit-to-bit", "Same" if same else "Different")
+    c2.metric("Output size", fmt_bytes(len(after_bytes)))
+
+
 def render_panel_2_compression() -> None:
     with st.container(border=True):
         step_header(2, "Compression")
-        left, right = st.columns(2, gap="large")
+        top_left, top_right = st.columns(2, gap="large")
 
-        with left:
+        with top_left:
             st.markdown("### Settings")
             mode = st.radio(
                 " ",
                 ["Non-compression", "Compression"],
                 horizontal=True,
                 key="storage_mode",
-            )
-            st.markdown(
-                """
-""",
-                unsafe_allow_html=True,
             )
             quality_mode = "Lossy"
             run = st.button("Run", type="primary", use_container_width=True, key="btn_run_compression")
@@ -481,7 +607,6 @@ def render_panel_2_compression() -> None:
                         out_path.write_bytes(stored_bytes)
                         cand = _candidate_from_bytes("non_compression_original_bytes", stored_bytes, len(raw), lossy=False)
                         if cand is None:
-                            # still allow non-compression, even if no magic; decoding may not self-identify.
                             cand = CompressionCandidate(
                                 rank=1,
                                 method="non_compression_original_bytes",
@@ -506,65 +631,27 @@ def render_panel_2_compression() -> None:
                             best, all_candidates = run_compression_benchmark(path, raw, quality_mode=quality_mode)
                             out_path = run_dir / f"selected_{best.method}{best.ext}"
                             out_path.write_bytes(best.data)
-
                         st.session_state["compression_candidates"] = all_candidates
                         st.session_state["selected_candidate"] = best
                         st.session_state["stored_bytes"] = best.data
                         st.session_state["stored_file_path"] = str(out_path)
                         st.session_state["stored_mode"] = mode
 
-                    #st.success("Storage bytes prepared.")
-
-        with right:
+        with top_right:
             st.markdown("### Result")
             cand: Optional[CompressionCandidate] = st.session_state.get("selected_candidate")
             if cand:
                 candidates = st.session_state.get("compression_candidates", []) or []
-                if candidates:
-                    labels = [
-                        f"{c.method} — {c.kind} — {fmt_bytes(c.size_bytes)} — {c.estimated_dna_nt:,} nt"
-                        for c in candidates
-                    ]
-                    current_idx = 0
-                    for i, c in enumerate(candidates):
-                        if c.method == cand.method and c.size_bytes == cand.size_bytes:
-                            current_idx = i
-                            break
-                    selected_idx = st.selectbox(
-                        "Select compressor",
-                        list(range(len(candidates))),
-                        index=current_idx,
-                        format_func=lambda i: labels[i],
-                        key="selected_compressor_idx",
-                    )
-                    selected_candidate = candidates[int(selected_idx)]
-                    if selected_candidate.method != cand.method or selected_candidate.size_bytes != cand.size_bytes:
-                        run_dir = WORK_ROOT / "compression_selected"
-                        run_dir.mkdir(parents=True, exist_ok=True)
-                        safe_method = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in selected_candidate.method)
-                        out_path = run_dir / f"selected_{safe_method}{selected_candidate.ext}"
-                        out_path.write_bytes(selected_candidate.data)
-                        st.session_state["selected_candidate"] = selected_candidate
-                        st.session_state["stored_bytes"] = selected_candidate.data
-                        st.session_state["stored_file_path"] = str(out_path)
-                        cand = selected_candidate
+                cand = _select_compression_candidate(cand, candidates)
 
                 c1, c2, c3 = st.columns(3)
                 c1.metric("Method", cand.method)
                 c2.metric("File extension", cand.kind)
                 c3.metric("Size", fmt_bytes(cand.size_bytes))
-                c1, c2, c3 = st.columns(3)
+                c1, c2 = st.columns(2)
                 c1.metric("Compression ratio", f"{cand.compression_ratio:.2f}")
-                #c2.metric("File saving", f"{cand.saving_pct:.2f}%")
                 c2.metric("DNA length", f"{cand.estimated_dna_nt:,} nt")
 
-                rows = [c.public_row() for c in st.session_state.get("compression_candidates", [])[:3]]
-                if rows:
-                    st.markdown("#### Methods")
-                    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-                stored_path = st.session_state.get("stored_file_path")
-                preview_file(stored_path, "File preview")
                 stored_bytes = st.session_state.get("stored_bytes")
                 if stored_bytes:
                     download_bytes_button(
@@ -576,6 +663,30 @@ def render_panel_2_compression() -> None:
             else:
                 st.info("Run compression first.")
 
+        cand = st.session_state.get("selected_candidate")
+        input_path = st.session_state.get("input_path")
+        if cand and input_path:
+            st.markdown("---")
+            bottom_left, bottom_right = st.columns([1.05, 1.25], gap="large")
+
+            with bottom_left:
+                st.markdown("### Methods")
+                rows = [c.public_row() for c in st.session_state.get("compression_candidates", [])]
+                if rows:
+                    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                else:
+                    st.info("No method table available.")
+
+            with bottom_right:
+                st.markdown("### File preview")
+                after_path = _write_preview_candidate_file(cand, st.session_state.get("input_name", "preview"))
+                p1, p2 = st.columns(2, gap="medium")
+                with p1:
+                    _preview_file_with_unique_text_key(input_path, "Before compression", "compression_before")
+                with p2:
+                    _preview_file_with_unique_text_key(after_path, "After compression", "compression_after")
+                _render_compression_quality_metrics(input_path, after_path, cand)
+
 def render_panel_3_encoding() -> None:
     with st.container(border=True):
         step_header(3, "Encoding")
@@ -584,7 +695,7 @@ def render_panel_3_encoding() -> None:
         with left:
             #st.markdown("### Bits → DNA")
             mapping = st.radio(
-                "",
+                "DNA design method",
                 MAPPING_OPTIONS,
                 horizontal=False,
                 key="encoding_mapping",
@@ -1146,7 +1257,7 @@ def render_panel_4_experiment() -> None:
             st.markdown("### Design")
 
             design_mode = st.radio(
-                "",
+                "Strand length mode",
                 ["Auto adjust length", "Manual total length"],
                 horizontal=True,
                 key="strand_design_mode",
@@ -1361,7 +1472,7 @@ def render_panel_5_decoding() -> None:
         with left:
             st.markdown("### Input")
             source = st.radio(
-                "",
+                "Decode source",
                 [
                     "Auto from previous step",
                     "Upload file without errors",
@@ -1591,8 +1702,8 @@ def render_panel_5_decoding() -> None:
 
             st.markdown("### Decoding method")
             decode_method = st.radio(
-                "",
-                ["Auto mapping", "Manual mapping"],
+                "Mapping selection",
+                ["Auto-detect mapping", "Manual mapping"],
                 horizontal=True,
                 key="decode_mapping_mode",
             )
@@ -1607,7 +1718,7 @@ def render_panel_5_decoding() -> None:
                 )
 
             st.markdown("### Settings")
-            with st.expander("Advanced setting", expanded=False):
+            with st.expander("Output extension", expanded=False):
                 st.caption("Choose how decoded bytes should be saved when the file cannot be restored automatically.")
                 default_force_mapping = _default_decode_mapping(manual_mapping)
                 force_mapping = st.selectbox(
@@ -1725,7 +1836,7 @@ def render_panel_5_decoding() -> None:
                 if note:
                     st.caption(note)
 
-                _preview_file_with_unique_text_key(restore.get("preview_path"), "Restored preview", "decode_restored")
+                _preview_file_with_unique_text_key(restore.get("preview_path"), "Output preview", "decode_restored")
                 file_path = restore.get("file_path")
                 if file_path and os.path.exists(file_path):
                     download_bytes_button(
@@ -1799,13 +1910,13 @@ def _domain_label_from_magic(m) -> str:
 
 def _preview_titles(domain: str) -> tuple[str, str, str]:
     if domain == "image":
-        return "Input image", "Decoded image", "Image validation"
+        return "Input image", "Restored image", "Image validation"
     if domain == "audio":
-        return "Input audio", "Decoded audio", "Audio validation"
+        return "Input audio", "Restored audio", "Audio validation"
     if domain == "video":
-        return "Input video", "Decoded video", "Video validation"
+        return "Input video", "Restored video", "Video validation"
     if domain == "text":
-        return "Input text", "Decoded text", "Text validation"
+        return "Input text", "Restored text", "Text validation"
     return "Input file", "Restored file", "File validation"
 
 
@@ -1944,7 +2055,11 @@ def _preview_file_with_unique_text_key(path: Optional[str], title: str, key_pref
 
     try:
         if kind in IMAGE_KINDS or ext in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}:
-            preview_file(path, title)
+            st.image(
+                path,
+                use_container_width=False,
+                width=260,
+            )
         elif kind in AUDIO_KINDS or ext in {".wav", ".mp3", ".ogg", ".opus", ".flac", ".m4a", ".aac"}:
             st.audio(path)
         elif kind in VIDEO_KINDS or ext in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}:
@@ -1961,10 +2076,10 @@ def _preview_file_with_unique_text_key(path: Optional[str], title: str, key_pref
         st.warning(f"Preview failed: {e}")
 
 
+
 def render_panel_6_analysis() -> None:
     with st.container(border=True):
         step_header(6, "Analysis")
-        left, right = st.columns(2, gap="large")
 
         input_path = st.session_state.get("input_path")
         stored_path = st.session_state.get("stored_file_path")
@@ -1973,61 +2088,69 @@ def render_panel_6_analysis() -> None:
         preview_path = restore.get("preview_path")
         mode = st.session_state.get("stored_mode", st.session_state.get("storage_mode", "—"))
 
-        input_bytes_for_type = Path(input_path).read_bytes() if input_path and os.path.exists(input_path) else b""
-        m_input_type = detect_magic(input_bytes_for_type) if input_bytes_for_type else None
-        domain = _domain_label_from_magic(m_input_type)
-        input_title, restored_title, validation_title = _preview_titles(domain)
+        if not input_path:
+            st.info("Upload a file first.")
+            return
 
-        with left:
+        if not restored_path or not os.path.exists(restored_path):
+            st.info("Run decoding to check DNA recovery.")
+            return
+
+        input_bytes = Path(input_path).read_bytes() if os.path.exists(input_path) else b""
+        restored_bytes = Path(restored_path).read_bytes()
+        stored_bytes = st.session_state.get("stored_bytes", b"") or b""
+
+        # Analysis is for DNA decoding only. Quality metrics are shown in Compression.
+        if mode == "Non-compression":
+            before_path = input_path
+            expected_bytes = input_bytes
+            before_label = "Before DNA encoding"
+        else:
+            before_path = stored_path or input_path
+            expected_bytes = stored_bytes
+            before_label = "Before DNA encoding"
+
+        bit_match = bool(expected_bytes) and sha256_bytes(expected_bytes) == sha256_bytes(restored_bytes)
+
+        top_left, top_right = st.columns([1.2, 1], gap="large")
+        with top_left:
+            st.markdown("### DNA recovery")
+            p1, p2 = st.columns(2)
+            with p1:
+                _preview_file_with_unique_text_key(before_path, before_label, "analysis_before_dna")
+            with p2:
+                _preview_file_with_unique_text_key(preview_path or restored_path, "After DNA decoding", "analysis_after_dna")
+
+        with top_right:
             st.markdown("### Result")
+            st.metric("Recovery", "Passed" if bit_match else "Failed")
+            st.metric("Bit-to-bit", "Same" if bit_match else "Different")
             c1, c2 = st.columns(2)
-            with c1:
-                _preview_file_with_unique_text_key(input_path, input_title, "input")
-            with c2:
-                _preview_file_with_unique_text_key(preview_path or restored_path, restored_title, "restored")
+            c1.metric("Before size", fmt_bytes(len(expected_bytes)))
+            c2.metric("After size", fmt_bytes(len(restored_bytes)))
 
-        with right:
-            if not input_path or not restored_path or not os.path.exists(restored_path):
-                st.info("Complete upload, encoding, and decoding first.")
-                return
-
-            input_bytes = Path(input_path).read_bytes()
-            restored_bytes = Path(restored_path).read_bytes()
-            stored_bytes = st.session_state.get("stored_bytes", b"")
-
-            if mode == "Non-compression":
-                exact = sha256_bytes(input_bytes) == sha256_bytes(restored_bytes)
-                st.metric("Exact recovery", "Passed" if exact else "Failed")
+            if bit_match:
+                st.success("DNA decoding reproduced the stored bytes exactly.")
             else:
-                exact = sha256_bytes(stored_bytes) == sha256_bytes(restored_bytes)
-                st.metric("Recovery", "Passed" if exact else "Failed")
+                st.warning("Decoded bytes differ from the stored bytes.")
 
-            c1, c2 = st.columns(2)
-            c1.metric("Input size", fmt_bytes(len(input_bytes)))
-            c2.metric("Decoded size", fmt_bytes(len(restored_bytes)))
+            st.caption("Compression quality is checked in Step 2. This step only checks recovery after DNA decoding.")
 
-            st.markdown(f"#### {validation_title}")
-            compare_restored = preview_path or restored_path
+            file_path = restore.get("file_path")
+            if file_path and os.path.exists(file_path):
+                magic = restore.get("magic", {}) or {}
+                download_bytes_button(
+                    "Download decoded file",
+                    Path(file_path).read_bytes(),
+                    os.path.basename(file_path),
+                    magic.get("mime", "application/octet-stream"),
+                )
 
-            if domain == "image" and compare_restored:
-                metrics = image_metrics(input_path, compare_restored)
-                if metrics.get("ok"):
-                    c1, c2 = st.columns(2)
-                    c1.metric("PSNR", f"{metrics['psnr']:.2f} dB")
-                    c2.metric("SSIM", f"{metrics['ssim']:.4f}")
-                else:
-                    st.info(f"Image validation unavailable: {metrics.get('reason')}")
-            elif domain == "text" and compare_restored:
-                metrics = text_similarity(input_path, compare_restored)
-                if metrics.get("ok"):
-                    c1, c2 = st.columns(2)
-                    c1.metric("Exact text", "Passed" if metrics["exact"] else "Failed")
-                    c2.metric("Similarity", f"{metrics['char_position_accuracy']:.4f}")
-                else:
-                    st.info(f"Text validation unavailable: {metrics.get('reason')}")
-            elif domain == "audio" and compare_restored:
-                _render_audio_validation(input_path, compare_restored)
-            elif domain == "video" and compare_restored:
-                _render_video_validation(input_path, compare_restored)
-            else:
-                st.info("Validation uses exact recovery, file size, and preview/download for this file type.")
+            extracted_path = restore.get("extracted_path")
+            if extracted_path and os.path.exists(extracted_path):
+                download_bytes_button(
+                    "Download extracted file",
+                    Path(extracted_path).read_bytes(),
+                    os.path.basename(extracted_path),
+                    "application/octet-stream",
+                )

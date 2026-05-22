@@ -36,9 +36,9 @@ def _render_hero() -> None:
     st.markdown(
         """
 <div class="hero-card">
-  <div class="hero-title">🧬 DNA Data Storage System</div>
+  <div class="hero-title">🧬 DNA Storage Pipeline</div>
   <div class="hero-subtitle">
-    A workflow for compression, DNA encoding, strand preparation, decoding, and validation.
+    A single-page workflow for compression, DNA encoding, strand preparation, decoding, and validation.
   </div>
 </div>
 """,
